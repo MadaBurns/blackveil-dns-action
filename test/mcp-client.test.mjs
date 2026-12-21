@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createMcpClient, parseRetryAfterMs, isRetryableStatus, McpProtocolError, MAX_RETRY_AFTER_MS } from '../lib/mcp-client.mjs';
+import { createMcpClient, parseRetryAfterMs, isRetryableStatus, McpProtocolError, MAX_RETRY_AFTER_MS, describeEdgeChallenge } from '../lib/mcp-client.mjs';
 
 function jsonResponse(body, { status = 200, headers = {} } = {}) {
 	return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -135,4 +135,27 @@ test('callTool surfaces isError results as protocol errors', async () => {
 	]);
 	await client.initialize({});
 	await assert.rejects(client.callTool('scan_domain', {}), /scan_domain returned an error: Error: invalid domain/);
+});
+
+test('a Cloudflare challenge fails fast with a readable error, not the challenge HTML', async () => {
+	const challengePage = '<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title></head><body>...</body></html>';
+	const { client, calls, sleeps } = scripted([
+		new Response(challengePage, { status: 403, headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge', 'cf-ray': 'abc123-AKL' } }),
+	]);
+	await assert.rejects(client.initialize({ name: 'x', version: '1' }), (err) => {
+		assert.ok(err instanceof McpProtocolError);
+		assert.equal(err.status, 403);
+		assert.match(err.message, /Cloudflare bot challenge/);
+		assert.match(err.message, /cf-ray abc123-AKL/);
+		assert.doesNotMatch(err.message, /<html/);
+		return true;
+	});
+	assert.equal(calls.length, 1);
+	assert.equal(sleeps.length, 0);
+});
+
+test('describeEdgeChallenge spots the challenge page by body even without the header', () => {
+	const res = new Response('', { status: 503 });
+	assert.match(describeEdgeChallenge(res, '<title>Just a moment...</title>'), /HTTP 503/);
+	assert.equal(describeEdgeChallenge(new Response('', { status: 403 }), '{"error":"forbidden"}'), null);
 });
